@@ -1,0 +1,65 @@
+name: Build patched CPA and Keeper
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Target Docker host architecture
+        required: true
+        type: choice
+        default: linux/amd64
+        options:
+          - linux/amd64
+          - linux/arm64
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      CPA_IMAGE: local/cli-proxy-api:v8.1.23-quota-guard-fast
+      KEEPER_IMAGE: local/cpa-usage-keeper:v2.2.2-fast-alias
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@v3
+        if: ${{ inputs.platform == 'linux/arm64' }}
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build from patched upstream sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          mkdir -p "$work/cpa" "$work/keeper"
+          curl -fsSL --retry 3 https://codeload.github.com/router-for-me/CLIProxyAPI/tar.gz/refs/tags/v8.1.23 |
+            tar -xz --strip-components=1 -C "$work/cpa"
+          curl -fsSL --retry 3 https://codeload.github.com/Willxup/cpa-usage-keeper/tar.gz/refs/tags/v2.2.2 |
+            tar -xz --strip-components=1 -C "$work/keeper"
+
+          cp -R "$GITHUB_WORKSPACE/cpa/." "$work/cpa/"
+          cp -R "$GITHUB_WORKSPACE/keeper/." "$work/keeper/"
+          docker buildx build --load --platform "$PLATFORM" --build-arg "VERSION=${CPA_IMAGE##*:}" -t "$CPA_IMAGE" "$work/cpa"
+          docker buildx build --load --platform "$PLATFORM" --build-arg "VERSION=${KEEPER_IMAGE##*:}" -t "$KEEPER_IMAGE" "$work/keeper"
+
+          out="$RUNNER_TEMP/cpa-keeper-images"
+          mkdir -p "$out"
+          docker save "$CPA_IMAGE" "$KEEPER_IMAGE" | gzip -1 > "$out/images.tar.gz"
+          (cd "$out" && sha256sum images.tar.gz > images.sha256)
+
+      - name: Upload offline image bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpa-keeper-${{ inputs.platform == 'linux/arm64' && 'arm64' || 'amd64' }}
+          path: ${{ runner.temp }}/cpa-keeper-images/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

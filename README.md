@@ -1,97 +1,157 @@
-# CPA / Keeper 定制补丁交接说明
+# CPA + Keeper 补丁与部署
 
-本仓库内容：
+适用于 [CLIProxyAPI v8.1.23](https://github.com/router-for-me/CLIProxyAPI/tree/v8.1.23) 和 [CPA Usage Keeper v2.2.2](https://github.com/Willxup/cpa-usage-keeper/tree/v2.2.2)。本仓库只保存补丁涉及的完整源码文件（`cpa/`、`keeper/`），不是两个项目的完整源码。
 
-- `cpa/`：CLIProxyAPI 额度保护补丁的**完整文件**（基准版本 v8.1.23；直接覆盖到上游源码树同名路径即可编译，换其他上游版本需三方合并）
-- `keeper/`：cpa-usage-keeper Fast 2.5× 计价补丁的**完整文件**（基准版本 v2.2.2）
-- 下文为移植、构建、部署与验收说明
+- **CPA 自动 `-fast` 别名**：当前 Codex OAuth 凭证可用、且目录声明支持 `priority` 的普通 GPT 对话或编程模型，会自动出现同名 `-fast` 入口。不包括专用文本、图像、语音、转写和实时音频模型。只有选自动别名才会请求 `service_tier: priority`，原模型名的行为不变。
+- **Keeper Fast 计价**：有基础价目时，符合条件的 Codex `-fast` 别名默认按 2.5× 估算。已有单独价目或明确的别名倍率时，不再默认叠加。这个数值不是上游账单。
+- **CPA 套餐额度保护**：可用配置文件开关，下面的首次安装配置保持关闭。它不修改 ChatGPT 账号的设置。
 
----
+## 1. 从 GitHub 获取镜像
 
+目标机需要 Linux、Docker 和 Docker Compose v2 或更新版；**无需访问旧服务器，也不必在目标机上访问 Docker Hub 或安装 Go、Node.js**。GitHub Actions 构建镜像，目标机下载后离线导入。同一版本的 CPA 和 Keeper 已有部署时，可只替换需要更新的服务。
 
-## 一、上游代码仓（补丁基于这些上游版本）
+1. 先在目标机运行 `uname -m`：`x86_64` 选 `linux/amd64`，`aarch64` 或 `arm64` 选 `linux/arm64`。
+2. 在 GitHub 打开 **Actions → Build patched CPA and Keeper → Run workflow**，选对应架构。需要仓库写权限；如果只有读取权限，先 fork 本仓库，在 fork 的 **Actions** 页面启用工作流，再手动运行。
+3. 构建成功后，从运行详情页下载 `cpa-keeper-amd64` 或 `cpa-keeper-arm64` Artifact。下载需要登录 GitHub，并允许 GitHub 的 Artifact 下载域名。产物保留 7 天；到期后可重跑构建。也可以用 `gh run download RUN_ID -R OWNER/REPO -n cpa-keeper-amd64` 下载并解压，替换运行 ID、仓库名和产物名。
+4. 将解压得到的 `images.tar.gz` 和 `images.sha256` 放在目标机同一目录。校验通过后再导入：
 
-- CLIProxyAPI: https://github.com/router-for-me/CLIProxyAPI （当前补丁基于 tag `v8.1.23`）
-- CPA Usage Keeper: https://github.com/Willxup/cpa-usage-keeper （当前补丁基于 tag `v2.2.2`）
+   ```bash
+   sha256sum -c images.sha256 && docker load -i images.tar.gz
+   ```
 
-下载方式（把版本号换成新目标版本即可）：
+导入的镜像：
 
-```bash
-curl -sL https://codeload.github.com/router-for-me/CLIProxyAPI/tar.gz/refs/tags/v8.1.23 | tar xz
-curl -sL https://codeload.github.com/Willxup/cpa-usage-keeper/tar.gz/refs/tags/v2.2.2 | tar xz
-```
+- `local/cli-proxy-api:v8.1.23-quota-guard-fast`
+- `local/cpa-usage-keeper:v2.2.2-fast-alias`
 
-## 二、补丁内容
+如果目标机运行时真的只能访问 GitHub，镜像仍可导入和启动；Codex 登录、查额度和模型请求另需目标机能访问相应上游服务。
 
-### 1. CPA：Codex 套餐额度保护（quota-guard）
+## 2. 部署到目标机
 
-- 行为：每次给请求挑选本地 Codex OAuth 账号前，先向 `https://chatgpt.com/backend-api/wham/usage` 发一次只读探测（5 秒超时，校验响应新鲜度）。
-- 判定：窗口 `used_percent >= 100 - reserve-percent`（默认 0.5），或额度无法验证时，跳过该账号继续挑下一个；全部不可用时返回错误，且不会悄悄切到要花钱的付费路由。
-- 开关：在 `config.yaml` 配置 `oauth.providers.codex.quota-guard.enabled`。
+### 已有 CPA / Keeper：只换镜像
 
-涉及文件（相对上游 v8.1.23 源码树，本仓库 `cpa/` 目录即这些文件的完整副本）：
-
-- `sdk/cliproxy/auth/codex_quota_admission.go`（核心选择器包装，新增文件）
-- `sdk/cliproxy/auth/codex_quota_admission_test.go`（新增）
-- `sdk/cliproxy/auth/conductor_selection.go`（`pickNextLegacy` / `pickNextMixed` 外包一层）
-- `internal/runtime/executor/codex_websockets_executor.go`（暴露 `CheckCodexPlanQuota` 方法）
-- `internal/runtime/executor/helps/codex_plan_quota.go` + `codex_plan_quota_test.go`（额度探测与判定）
-- `internal/config/config_types.go`、`internal/config/parse.go`（YAML 配置项与校验）
-- `internal/config/codex_quota_guard_test.go`（新增）
-
-### 2. Keeper：Codex Fast 别名自动 2.5× 计价
-
-- 行为：`executor_type=CodexExecutor`、`model_alias` 以 `-fast` 结尾、价目本身不是 Fast 且不是图片/音视频类模型（排除 image/audio/video/realtime/tts/transcrib）、且没有针对该别名的显式规则时，自动叠加 2.5×。
-- 优先级：面板里建的显式 `model_alias` 规则（包括倍率 1 的豁免）永远优先。以后新增 `xxx-fast` 别名不需要再手工建规则。
-
-涉及文件（相对上游 v2.2.2 源码树，本仓库 `keeper/` 目录即完整副本）：
-
-- `internal/pricing/resolver.go`（`matchingRuleMultiplier` 加默认 Fast 倍率逻辑）
-- `internal/pricing/snapshot.go`（保留倍率为 1 的别名规则，用于显式豁免）
-- `internal/pricing/test/codex_fast_test.go`（11 个测试用例）
-
-## 三、如何移植到新版本（升级时照此做）
-
-以 CPA 为例，Keeper 完全同理：
+先备份 Compose、应用配置和持久化数据，保留旧镜像及其标签。**不要直接降级到本补丁的基准版本，也不要用首次安装示例覆盖现有配置。** 修改实际生效的 Compose 文件，将对应服务的 `image:` 换成上面的镜像名、设 `pull_policy: never`，保留原有端口、环境变量、网络和挂载。确认镜像生效后重建：
 
 ```bash
-# 1. 拿上游新源码
-curl -sL https://codeload.github.com/router-for-me/CLIProxyAPI/tar.gz/refs/tags/<新版本> | tar xz
-cd CLIProxyAPI-<新版本>
-# 2. 覆盖补丁文件（先解出归档对比上游，手动合并冲突——上游若改过同段函数需三方合并）
-tar xzf cpa-v8123-source-changes.tar.gz -C .
-# 3. 构建 + 测试（用 Docker 避免本机依赖问题）
-docker run --rm -v "$PWD:/work" -w /work golang:1.26-bookworm sh -c \
-  'go build ./... && go test -count=1 ./internal/config/... ./sdk/cliproxy/auth/... ./internal/runtime/executor/...'
-docker run --rm -v "$PWD:/work" -w /work golang:1.26-bookworm sh -c \
-  'CGO_ENABLED=1 go build -ldflags "-s -w -X main.Version=<版本>-quota-guard.N -X main.Commit=<版本>-guardN" -o CLIProxyAPI ./cmd/server'
+docker compose config --images
+docker compose up -d --no-build --pull never
+docker compose ps
 ```
 
-Keeper 额外一步：前端内嵌，先 `cd web && npm ci && npm run build`，再 `go build ./cmd/server`（musl 构建用 `golang:1.26-alpine` + `apk add build-base`）。
+如果只替换 CPA，把上面的 `docker compose up` 换成 `docker compose up -d --no-deps --no-build --pull never cli-proxy-api`（服务名以现有 Compose 为准）。
 
-注意：只用本仓库的全量文件直接覆盖会丢掉上游同文件的新改动。正确做法是以它们为参考做三方合并（旧补丁文件 vs 旧上游 vs 新上游）。
+### 首次安装：建一个独立的部署目录
 
-## 四、打包成镜像 + 部署
+在**仓库之外**建部署目录，在该目录运行 `umask 077` 和 `mkdir -p cpa/auths cpa/logs keeper`。创建以下三个文件。每个 `REPLACE_WITH_…` 都换成自己生成的密钥，三个值彼此独立。真实文件、认证目录和数据目录只保存在目标机，不上传 GitHub。
 
-CPA（Dockerfile）：
+`.env`：
 
-```dockerfile
-FROM eceasy/cli-proxy-api@<与上游版本对应的 digest>
-COPY --chmod=0755 CLIProxyAPI /CLIProxyAPI/CLIProxyAPI
-ENV CPA_CODEX_QUOTA_GUARD=1
+```dotenv
+CPA_MANAGEMENT_KEY=REPLACE_WITH_YOUR_CPA_MANAGEMENT_KEY
+KEEPER_LOGIN_PASSWORD=REPLACE_WITH_YOUR_KEEPER_PASSWORD
 ```
 
-Keeper（Dockerfile）：
+`cpa/config.yaml`：
 
-```dockerfile
-FROM ghcr.io/willxup/cpa-usage-keeper:<版本>
-COPY --chmod=0755 cpa-usage-keeper /app/cpa-usage-keeper
+```yaml
+server:
+  host: ""
+  port: 8317
+management:
+  allow-remote: true
+  secret-key: ""
+access:
+  api-keys:
+    - "REPLACE_WITH_YOUR_CPA_CLIENT_KEY"
+oauth:
+  auth-dir: "~/.cli-proxy-api"
+  providers:
+    codex:
+      quota-guard:
+        enabled: false
+        reserve-percent: 0.5
+observability:
+  usage:
+    usage-statistics-enabled: true
 ```
 
-在服务器上 `docker build -t local/cli-proxy-api:<tag> .` / `docker build -t local/cpa-usage-keeper:<tag> .`，然后改 `docker-compose.override.yml` 的 `image:`，`docker compose up -d --no-deps <服务名>`。
+`compose.yaml`：
 
-## 五、验收清单
+```yaml
+services:
+  cli-proxy-api:
+    image: local/cli-proxy-api:v8.1.23-quota-guard-fast
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      MANAGEMENT_PASSWORD: "${CPA_MANAGEMENT_KEY:?set CPA_MANAGEMENT_KEY in .env}"
+    ports:
+      - "127.0.0.1:8317:8317"
+    volumes:
+      - ./cpa/config.yaml:/CLIProxyAPI/config.yaml
+      - ./cpa/auths:/root/.cli-proxy-api
+      - ./cpa/logs:/CLIProxyAPI/logs
 
-- `go build ./...` 通过；CPA 跑 `go test ./internal/config/... ./sdk/cliproxy/auth/... ./internal/runtime/executor/...`；Keeper 全量 `go test ./internal/...`（含 11 个 Fast 用例）
-- 真实请求一个 `-fast` 别名模型，Keeper 新事件成本 / 基础价 = 2.5000
-- quota-guard 开（`enabled: true`）时，把 reserve-percent 调到接近当前用量，应看到账号被跳过；关（`enabled: false`）时请求直通
+  cpa-usage-keeper:
+    image: local/cpa-usage-keeper:v2.2.2-fast-alias
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - cli-proxy-api
+    environment:
+      CPA_BASE_URL: http://cli-proxy-api:8317
+      REDIS_QUEUE_ADDR: cli-proxy-api:8317
+      CPA_MANAGEMENT_KEY: "${CPA_MANAGEMENT_KEY:?set CPA_MANAGEMENT_KEY in .env}"
+      AUTH_ENABLED: "true"
+      LOGIN_PASSWORD: "${KEEPER_LOGIN_PASSWORD:?set KEEPER_LOGIN_PASSWORD in .env}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./keeper:/data
+```
+
+```bash
+chmod 600 .env cpa/config.yaml
+docker compose config --quiet && docker compose up -d --no-build --pull never
+docker compose ps
+```
+
+`CPA_MANAGEMENT_KEY` 就是 CPA 面板的登录密钥：Compose 把它作为 `MANAGEMENT_PASSWORD` 传给 CPA，也把同一个值交给 Keeper。Keeper 网页另用 `KEEPER_LOGIN_PASSWORD`。`allow-remote: true` 是让同一 Compose 网络内的 Keeper 能访问 CPA；两个宿主机端口只绑定 `127.0.0.1`。要从另一台机器访问面板，用 SSH 隧道或已有的受保护入口，不要直接把管理端口暴露到公网。
+
+## 3. 登录与验收
+
+```bash
+curl -fsS http://127.0.0.1:8317/healthz
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+1. 打开 CPA 的 `http://127.0.0.1:8317/management.html`，用 `CPA_MANAGEMENT_KEY` 登录，添加自己的 Codex OAuth 凭证。已允许设备码登录的账号也可运行：
+
+   ```bash
+   docker compose run --rm --no-deps cli-proxy-api \
+     ./CLIProxyAPI --config /CLIProxyAPI/config.yaml --codex-device-login
+   ```
+
+2. 用 `access.api-keys` 中的**客户端密钥**查模型列表，不会产生推理用量：
+
+   ```bash
+   read -rsp 'CPA client API key: ' CPA_CLIENT_KEY; printf '\n'
+   printf 'header = "Authorization: Bearer %s"\n' "$CPA_CLIENT_KEY" |
+     curl -fsS --config - http://127.0.0.1:8317/v1/models
+   unset CPA_CLIENT_KEY
+   ```
+
+   例如，若 `gpt-6-luna` 对账号可用且支持 Fast，列表应同时出现 `gpt-6-luna-fast`。不需要逐个配置。已有同名手工别名不会被覆盖，已有的模型排除规则和请求参数覆盖规则仍然生效。
+
+3. 打开 Keeper 的 `http://127.0.0.1:8080`，用 Keeper 登录密码进入。可以在下一次正常调用 `-fast` 别名后查看用量和费用；模型要有基础价目才会显示相应的计价估算。
+
+## 4. 维护与回滚
+
+- **修改登录密钥**：在目标机改 `.env`，用 `docker compose up -d --no-build --pull never --force-recreate cli-proxy-api cpa-usage-keeper` 重建容器。仅 `restart` 不会读入新环境变量。
+- **开关额度保护**：编辑 `cpa/config.yaml` 的 `oauth.providers.codex.quota-guard.enabled`，设成 `true` 或 `false`，然后用 `docker compose up -d --no-deps --no-build --pull never --force-recreate cli-proxy-api` 重建。打开时，CPA 跳过剩余套餐额度低于或等于 `reserve-percent` 或无法确认额度的 Codex OAuth 凭证；没有合适凭证时拒绝请求。
+- **重算 Keeper 历史费用**：目标机已有历史数据时，确认基础价目后，在 Keeper 的价格设置选「重算历史费用」。没有保存 Fast 别名的旧记录不能据此区分是否使用了 Fast。
+- **回滚**：将 Compose 的 `image:` 改回之前保留的镜像标签，运行 `docker compose up -d --no-build --pull never`。如果数据库已被新版本迁移，回滚前停写并保留当前数据库，再恢复与旧版本对应的部署前备份。不要执行 `docker compose down -v`。
+
+## 源码与升级
+
+[构建工作流](.github/workflows/build-images.yml) 下载指定版本的官方源码，把本仓库 `cpa/`、`keeper/` 的完整文件覆盖到对应相对路径，再使用上游 Dockerfile 构建。迁移到更新版本时，先在新版本源码上合并这些改动并重新测试，不要直接覆盖不同版本的同名文件。上游许可见 [CPA](licenses/CLIProxyAPI.txt) 和 [Keeper](licenses/cpa-usage-keeper.txt)。
